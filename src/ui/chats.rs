@@ -2751,8 +2751,8 @@ fn sound_menu(app: &mut App, ui: &mut fastframe_ui::MenuUi<'_>, chat: &Chat) {
     let none_label = crate::i18n::gettext(locale, "No sound");
     let sounds: [(Option<NotificationSound>, std::borrow::Cow<'static, str>); 5] = [
         (None, default_label),
-        (Some(NotificationSound::Receive), "Pidgin".into()),
-        (Some(NotificationSound::Alert), "Pidgin alert".into()),
+        (Some(NotificationSound::Receive), "WhatsApp Pop".into()),
+        (Some(NotificationSound::Alert), "WhatsApp Chime".into()),
         (Some(NotificationSound::System), system_label),
         (Some(NotificationSound::None), none_label),
     ];
