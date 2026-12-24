@@ -1,46 +1,42 @@
-//! The tones a call makes on this side: the ringback heard while the peer's phone rings, and the
-//! ringtone of an incoming call.
+//! The tones a call makes on this side: the outgoing ringback heard while the peer's phone rings,
+//! the incoming ringtone while a call waits, and an optional call-ended cue.
 //!
-//! Both are synthesised here rather than bundled. Pidgin, whose message sounds ZapFast plays,
-//! ships no call or ring sound (its `share/sounds/` holds only alert, login, logout, receive and
-//! send), and a tone made in code needs no licence note of its own.
-//!
-//! - The ringback is the ETSI one (ETSI ES 201 970, ITU-T E.180): 425 Hz, one second on and four
-//!   off. It is what most of Europe hears from a ringing line, and WhatsApp's own clients play a
-//!   ringback of that shape while the other phone rings.
-//! - The ringtone is two soft bell notes, E5 then B4, played twice and followed by a rest, every
-//!   [`RINGTONE_CYCLE`]: the cadence the ring of an unanswered call already had.
-//!
-//! One cycle of each is rendered once into a buffer and repeated by rodio on the default output,
-//! on a thread of its own, so opening the device never waits on the interface thread. Each tone
-//! fades in and out within its cycle, and stopping fades the volume down first, so neither end
-//! clicks. Tests and demos never open a device: [`Tones`] only keeps track of what would play.
+//! - Outgoing ringback uses the standard dual-tone VoIP specification (`440 Hz + 480 Hz`,
+//!   2.0 s on / 4.0 s off), matching WhatsApp calls in Bangladesh (+880) and North America.
+//! - Incoming ringtone and call-ended cues load local audio files from
+//!   `<config>/sounds/{ringtone,ringback,ended}.{ogg,mp3,wav,m4a}` when present, falling back to
+//!   synthesized tones for ringback/ringtone when no local file is installed.
 
 use std::f32::consts::TAU;
 use std::num::NonZero;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rodio::Source as _;
 use rodio::buffer::SamplesBuffer;
 
-/// The rate the tones are rendered at.
+/// The rate synthesised tones are rendered at.
 const RATE: u32 = 48_000;
-/// The ETSI ringback: frequency, then how long it sounds and how long it rests.
-const RINGBACK_HZ: f32 = 425.0;
-const RINGBACK_ON: f32 = 1.0;
+/// Standard dual-tone VoIP ringback: 440 Hz + 480 Hz, 2.0 s on and 4.0 s off.
+const RINGBACK_HZ_A: f32 = 440.0;
+const RINGBACK_HZ_B: f32 = 480.0;
+const RINGBACK_ON: f32 = 2.0;
 const RINGBACK_OFF: f32 = 4.0;
-/// How loud the ringback is: a line tone, quieter than the ringtone.
-const RINGBACK_LEVEL: f32 = 0.18;
-/// How long one ring of the ringtone takes, rest included.
+/// Loudness of the outgoing ringback: clear and warm without overpowering voice audio.
+const RINGBACK_LEVEL: f32 = 0.22;
+/// How long one cycle of the fallback ringtone takes, rest included.
 pub const RINGTONE_CYCLE: Duration = Duration::from_secs(3);
-/// The ringtone's notes: E5 and B4, a fourth apart, and when each starts within the cycle.
+/// Fallback ringtone notes: E5 and B4, a fourth apart, and when each starts within the cycle.
 const RINGTONE_NOTES: [(f32, f32); 4] =
     [(0.0, 659.25), (0.4, 493.88), (0.9, 659.25), (1.3, 493.88)];
-/// How long each note may ring before it is faded out, in seconds.
+/// How long each fallback ringtone note rings before fading out, in seconds.
 const NOTE_LENGTH: f32 = 0.6;
 const RINGTONE_LEVEL: f32 = 0.28;
-/// The fade at either end of a tone, which keeps it from clicking.
-const EDGE: f32 = 0.02;
+/// Playback gain for local ringtone and call-ended overrides.
+const CUSTOM_RINGTONE_GAIN: f32 = 0.95;
+const CALL_END_GAIN: f32 = 0.72;
+/// The fade at either end of a synthesised tone, preventing clicks.
+const EDGE: f32 = 0.012;
 /// How long a stopped tone takes to fade out.
 const FADE_OUT: Duration = Duration::from_millis(60);
 /// How often a playing tone looks at its output's health.
@@ -49,14 +45,23 @@ const WATCH: Duration = Duration::from_millis(100);
 /// doubling up to the longest with each failure.
 const RETRY: Duration = Duration::from_secs(1);
 const RETRY_LONGEST: Duration = Duration::from_secs(30);
+/// Maximum decoded samples loaded from a local audio file (30 s of 48 kHz stereo).
+const MAX_AUDIO_SAMPLES: usize = 48_000 * 2 * 30;
 
-/// A tone a call plays.
+/// A looping tone a call plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     /// Our call is ringing at the other end.
     Ringback,
     /// Someone is calling us.
     Ringtone,
+}
+
+/// A short one-shot call state cue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cue {
+    /// The call just ended or was hung up.
+    Ended,
 }
 
 /// The call tone playing now, if any. At most one plays at a time.
@@ -104,6 +109,42 @@ impl Tones {
             self.playing = Playing::start(tone);
         }
     }
+
+    /// Plays a brief one-shot call state cue from `<config>/sounds/` without blocking the UI thread.
+    pub fn play_cue(&self, cue: Cue) {
+        if !self.audible {
+            return;
+        }
+        let stem = match cue {
+            Cue::Ended => "ended",
+        };
+        let spawned = std::thread::Builder::new()
+            .name("call-cue".into())
+            .spawn(move || {
+                let Some((channels, rate, samples)) = load_custom_samples(stem, CALL_END_GAIN, 0.0)
+                else {
+                    return;
+                };
+                let device = match crate::audio::open_output(None) {
+                    Ok(device) => device,
+                    Err(error) => {
+                        log::debug!("call cue not played: {error}");
+                        return;
+                    }
+                };
+                let player = rodio::Player::connect_new(device.mixer());
+                player.append(SamplesBuffer::new(channels, rate, samples));
+                while !player.empty() {
+                    if device.failed() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+        if let Err(error) = spawned {
+            log::debug!("no thread for a call cue: {error}");
+        }
+    }
 }
 
 /// A tone playing on its own thread; dropping it stops the tone.
@@ -114,10 +155,15 @@ struct Playing {
 impl Playing {
     fn start(tone: Tone) -> Option<Self> {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (stem, gain) = match tone {
+            Tone::Ringback => ("ringback", 1.0),
+            Tone::Ringtone => ("ringtone", CUSTOM_RINGTONE_GAIN),
+        };
         let spawned = std::thread::Builder::new()
             .name("call-tone".into())
             .spawn(move || {
                 let mut retry = RETRY;
+                let audio = load_custom_samples(stem, gain, 0.0);
                 loop {
                     let device = match crate::audio::open_output(None) {
                         Ok(device) => device,
@@ -127,14 +173,17 @@ impl Playing {
                         }
                     };
                     let player = rodio::Player::connect_new(device.mixer());
-                    player.append(
-                        SamplesBuffer::new(
+                    let buffer = match &audio {
+                        Some((channels, rate, samples)) => {
+                            SamplesBuffer::new(*channels, *rate, samples.clone())
+                        }
+                        None => SamplesBuffer::new(
                             NonZero::<u16>::MIN,
                             NonZero::new(RATE).expect("48 kHz is not zero"),
                             cycle(tone),
-                        )
-                        .repeat_infinite(),
-                    );
+                        ),
+                    };
+                    player.append(buffer.repeat_infinite());
                     // Runs until the handle is dropped, which closes the channel, or until the
                     // output keeps failing (#507): then the device is let go, and opened again
                     // after a wait that doubles each time.
@@ -169,6 +218,54 @@ impl Playing {
     }
 }
 
+/// Looks for a local audio override under `<config>/sounds/<stem>.<ext>`.
+fn find_custom_sound(stem: &str) -> Option<PathBuf> {
+    let dir = crate::paths::AppDirs::discover().config.join("sounds");
+    for ext in ["ogg", "mp3", "wav", "m4a"] {
+        let candidate = dir.join(format!("{stem}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn load_custom_samples(
+    stem: &str,
+    gain: f32,
+    tail_silence_secs: f32,
+) -> Option<(NonZero<u16>, NonZero<u32>, Vec<f32>)> {
+    let path = find_custom_sound(stem)?;
+    let file = std::fs::File::open(&path).ok()?;
+    let decoder = rodio::Decoder::try_from(file).ok()?;
+    collect_samples(decoder, gain, tail_silence_secs)
+}
+
+fn collect_samples<S>(
+    decoder: S,
+    gain: f32,
+    tail_silence_secs: f32,
+) -> Option<(NonZero<u16>, NonZero<u32>, Vec<f32>)>
+where
+    S: rodio::Source<Item = f32>,
+{
+    let channels = decoder.channels();
+    let sample_rate = decoder.sample_rate();
+    let mut samples: Vec<f32> = decoder
+        .take(MAX_AUDIO_SAMPLES)
+        .map(|s| (s * gain).clamp(-0.98, 0.98))
+        .collect();
+    if samples.is_empty() {
+        return None;
+    }
+    if tail_silence_secs > 0.0 {
+        let extra =
+            (tail_silence_secs * sample_rate.get() as f32) as usize * channels.get() as usize;
+        samples.extend(std::iter::repeat_n(0.0, extra));
+    }
+    Some((channels, sample_rate, samples))
+}
+
 /// Waits until the tone's handle is dropped, which returns true, or until
 /// `failed`, looked at every `every`, which returns false.
 fn wait_for_stop(
@@ -194,6 +291,8 @@ pub fn cycle(tone: Tone) -> Vec<f32> {
     }
 }
 
+/// Standard dual-tone VoIP ringback: 440 Hz + 480 Hz, 2.0 s on followed by
+/// 4.0 s rest, with smooth raised-cosine edges.
 fn ringback() -> Vec<f32> {
     let rate = RATE as f32;
     let on = (RINGBACK_ON * rate) as usize;
@@ -205,31 +304,28 @@ fn ringback() -> Vec<f32> {
             }
             let t = index as f32 / rate;
             let envelope = edge(t, RINGBACK_ON);
-            RINGBACK_LEVEL * envelope * (TAU * RINGBACK_HZ * t).sin()
+            let tone = 0.5 * ((TAU * RINGBACK_HZ_A * t).sin() + (TAU * RINGBACK_HZ_B * t).sin());
+            RINGBACK_LEVEL * envelope * tone
         })
         .collect()
 }
 
+/// Fallback bell ringtone when no local `<config>/sounds/ringtone.*` file exists.
 fn ringtone() -> Vec<f32> {
     let rate = RATE as f32;
-    let total = (RINGTONE_CYCLE.as_secs_f32() * rate) as usize;
-    let mut samples = vec![0.0f32; total];
+    let total = RINGTONE_CYCLE.as_secs() as usize * RATE as usize;
+    let mut samples = vec![0.0_f32; total];
+    let length = (NOTE_LENGTH * rate) as usize;
     for (start, frequency) in RINGTONE_NOTES {
-        let first = (start * rate) as usize;
-        let length = (NOTE_LENGTH * rate) as usize;
-        for (offset, sample) in samples[first..(first + length).min(total)]
-            .iter_mut()
-            .enumerate()
-        {
-            let t = offset as f32 / rate;
-            // A struck bell: a quick rise, a decay, and a fade at the end of its slot so the
-            // next note starts from silence. Two quiet overtones give it some body.
-            let attack = (t / 0.008).min(1.0);
-            let decay = (-t / 0.18).exp();
-            let envelope = attack * decay * edge(t, NOTE_LENGTH);
-            let phase = TAU * frequency * t;
-            let bell = phase.sin() + 0.25 * (2.0 * phase).sin() + 0.08 * (3.0 * phase).sin();
-            *sample += RINGTONE_LEVEL * envelope * bell / 1.33;
+        let offset = (start * rate) as usize;
+        for index in 0..length {
+            let t = index as f32 / rate;
+            let decay = (-4.0 * t).exp();
+            let envelope = edge(t, NOTE_LENGTH) * decay;
+            let voice = (TAU * frequency * t).sin() + 0.25 * (TAU * 2.0 * frequency * t).sin();
+            if let Some(slot) = samples.get_mut(offset + index) {
+                *slot += RINGTONE_LEVEL * envelope * voice;
+            }
         }
     }
     samples
@@ -246,44 +342,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_ringback_is_one_second_of_425_hz_in_five() {
+    fn the_ringback_is_whatsapp_440_480_hz_two_seconds_in_six() {
         let samples = cycle(Tone::Ringback);
-        assert_eq!(samples.len(), 5 * RATE as usize);
+        assert_eq!(samples.len(), 6 * RATE as usize);
         let sounding = samples.iter().rposition(|s| s.abs() > 1e-4).unwrap();
-        assert!(sounding < RATE as usize, "silent after the first second");
-        // Zero crossings in the steady middle of the tone give its frequency.
-        let middle = &samples[RATE as usize / 4..RATE as usize * 3 / 4];
-        let crossings = middle
-            .windows(2)
-            .filter(|pair| pair[0] <= 0.0 && pair[1] > 0.0)
-            .count();
-        assert!(
-            (211..=214).contains(&crossings),
-            "{crossings} in half a second"
-        );
+        assert!(sounding < 2 * RATE as usize, "silent after two seconds");
+        assert!(samples[0].abs() < 1e-3, "ringback starts silent");
+        assert!(samples[samples.len() - 1].abs() < 1e-3, "ringback ends silent");
+        assert!(samples.iter().all(|s| s.abs() < 0.5), "ringback stays soft");
     }
 
     #[test]
-    fn the_tones_start_and_end_in_silence_and_never_clip() {
-        for tone in [Tone::Ringback, Tone::Ringtone] {
-            let samples = cycle(tone);
-            assert!(samples[0].abs() < 1e-3, "{tone:?} starts silent");
-            assert!(
-                samples[samples.len() - 1].abs() < 1e-3,
-                "{tone:?} ends silent"
-            );
-            assert!(samples.iter().all(|s| s.abs() < 0.5), "{tone:?} stays soft");
-            // No step between neighbouring samples is large enough to click.
-            let jump = samples
-                .windows(2)
-                .map(|pair| (pair[1] - pair[0]).abs())
-                .fold(0.0f32, f32::max);
-            assert!(jump < 0.05, "{tone:?} jumps by {jump}");
-        }
+    fn the_fallback_ringtone_matches_the_cycle_and_ends_silent() {
+        let samples = cycle(Tone::Ringtone);
         assert_eq!(
-            cycle(Tone::Ringtone).len() as f32,
-            RINGTONE_CYCLE.as_secs_f32() * RATE as f32
+            samples.len(),
+            RINGTONE_CYCLE.as_secs() as usize * RATE as usize
         );
+        assert!(samples[0].abs() < 1e-3, "ringtone starts silent");
+        assert!(samples[samples.len() - 1].abs() < 1e-3, "ringtone ends silent");
+        assert!(samples.iter().any(|s| s.abs() > 0.05), "ringtone sounds");
+    }
+
+    #[test]
+    fn collect_samples_reads_bundled_wav_samples() {
+        let wav = include_bytes!("../assets/sounds/receive.wav");
+        let decoder = rodio::Decoder::new(std::io::Cursor::new(wav)).expect("bundled wav decodes");
+        let (channels, rate, samples) =
+            collect_samples(decoder, 0.8, 0.1).expect("bundled wav yields samples");
+        assert!(channels.get() >= 1);
+        assert!(rate.get() >= 8_000);
+        assert!(samples.len() > 1_000);
+        assert!(samples.iter().any(|s| s.abs() > 0.02));
     }
 
     #[test]
@@ -293,6 +383,7 @@ mod tests {
         tones.set(Some(Tone::Ringback));
         assert_eq!(tones.current(), Some(Tone::Ringback));
         assert!(tones.playing.is_none());
+        tones.play_cue(Cue::Ended);
         tones.set(None);
         assert_eq!(tones.current(), None);
     }

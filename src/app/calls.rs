@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use super::{App, CALL_FAREWELL, notification_sound};
 use crate::backend::{Backend, Command};
-use crate::call_tones::Tone;
+use crate::call_tones::{Cue, Tone};
 use crate::calls::{CallPhase, CallUpdate};
 use crate::model::{AccountId, Action, CallDirection, Chat, ChatId};
 use crate::settings::NotificationSound;
@@ -321,6 +321,7 @@ impl App {
         let finished = !update.phase.is_live();
         let incoming = update.direction == CallDirection::Incoming;
         let was_live = self.call_live() && !other_account;
+        let just_ended = finished && was_live;
         // A peer who stopped sending video leaves no picture: the last frame
         // is not a live one, so the surface goes back to their photo.
         if !update.remote_video || other_account {
@@ -372,6 +373,9 @@ impl App {
             self.notify_incoming_call();
         }
         self.sync_call_tone();
+        if just_ended && self.settings.message_sound != NotificationSound::None {
+            self.call_tones.play_cue(Cue::Ended);
+        }
     }
 
     /// Places a call from the chat header or the Calls page: the screen shows
@@ -451,12 +455,17 @@ impl App {
                 self.notifications.clear_call(&account, &call.chat);
             }
         }
+        let should_play_end_cue =
+            call.phase.is_live() && self.settings.message_sound != NotificationSound::None;
         self.call_account = None;
         self.call_surface_until = None;
         self.call_placed = None;
         self.call_rings = None;
         self.drop_call_frames();
         self.sync_call_tone();
+        if should_play_end_cue {
+            self.call_tones.play_cue(Cue::Ended);
+        }
         self.request_call_repaint();
     }
 

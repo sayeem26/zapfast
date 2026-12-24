@@ -379,9 +379,31 @@ impl Notifications {
     }
 }
 
-/// Pidgin's message and alert sounds (GPL-2.0, see `assets/sounds/README.md`).
+/// Bundled fallback notification sounds. Local files under
+/// `<config>/sounds/{receive,alert}.{mp3,ogg,wav,m4a}` override them without
+/// rebuilding.
 const RECEIVE: &[u8] = include_bytes!("../assets/sounds/receive.wav");
 const ALERT: &[u8] = include_bytes!("../assets/sounds/alert.wav");
+
+/// Looks for a local user sound override under `<config>/sounds/<stem>.<ext>`.
+fn find_custom_sound(stem: &str) -> Option<PathBuf> {
+    let dir = crate::paths::AppDirs::discover().config.join("sounds");
+    for ext in ["mp3", "ogg", "wav", "m4a"] {
+        let candidate = dir.join(format!("{stem}.{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn has_local_override(sound: &NotificationSound) -> bool {
+    match sound {
+        NotificationSound::Receive => find_custom_sound("receive").is_some(),
+        NotificationSound::Alert => find_custom_sound("alert").is_some(),
+        _ => false,
+    }
+}
 
 /// Whether the notification itself plays the sound, instead of ZapFast. On
 /// macOS a sound the notification plays is silenced along with the banner by
@@ -396,15 +418,17 @@ fn sound_file(sound: &NotificationSound) -> Option<&'static str> {
 }
 
 fn played_by_notification(sound: &NotificationSound) -> bool {
-    sound_file(sound).is_some_and(fastframe_notifications::bundled_sound_exists)
+    !has_local_override(sound)
+        && sound_file(sound).is_some_and(fastframe_notifications::bundled_sound_exists)
 }
 
 fn native_sound(sound: &NotificationSound) -> fastframe_notifications::Sound {
     use fastframe_notifications::Sound;
     if *sound == NotificationSound::System {
         Sound::Default
-    } else if let Some(name) =
-        sound_file(sound).filter(|name| fastframe_notifications::bundled_sound_exists(name))
+    } else if !has_local_override(sound)
+        && let Some(name) =
+            sound_file(sound).filter(|name| fastframe_notifications::bundled_sound_exists(name))
     {
         Sound::Named(name.into())
     } else {
@@ -416,8 +440,28 @@ fn native_sound(sound: &NotificationSound) -> fastframe_notifications::Sound {
 /// their preview in Settings. System sounds and silence play nothing here.
 pub fn play_sound(sound: NotificationSound) {
     let source: Box<dyn Fn() -> std::io::Result<Box<dyn ReadSeek>> + Send> = match sound {
-        NotificationSound::Receive => Box::new(|| Ok(Box::new(std::io::Cursor::new(RECEIVE)))),
-        NotificationSound::Alert => Box::new(|| Ok(Box::new(std::io::Cursor::new(ALERT)))),
+        NotificationSound::Receive => {
+            let override_path = find_custom_sound("receive");
+            Box::new(move || {
+                if let Some(path) = &override_path
+                    && let Ok(file) = std::fs::File::open(path)
+                {
+                    return Ok(Box::new(std::io::BufReader::new(file)));
+                }
+                Ok(Box::new(std::io::Cursor::new(RECEIVE)))
+            })
+        }
+        NotificationSound::Alert => {
+            let override_path = find_custom_sound("alert");
+            Box::new(move || {
+                if let Some(path) = &override_path
+                    && let Ok(file) = std::fs::File::open(path)
+                {
+                    return Ok(Box::new(std::io::BufReader::new(file)));
+                }
+                Ok(Box::new(std::io::Cursor::new(ALERT)))
+            })
+        }
         NotificationSound::Custom(path) => Box::new(move || {
             Ok(Box::new(std::io::BufReader::new(std::fs::File::open(
                 &path,
@@ -1009,5 +1053,19 @@ mod tests {
             ),
             ("{account} · Work".to_owned(), "{summary}: Hello".to_owned())
         );
+    }
+
+    #[test]
+    fn bundled_notification_sounds_decode() {
+        for (name, bytes) in [("receive", RECEIVE), ("alert", ALERT)] {
+            let decoder = rodio::Decoder::new(std::io::Cursor::new(bytes))
+                .unwrap_or_else(|err| panic!("{name} failed to decode: {err}"));
+            let samples: Vec<f32> = decoder.collect();
+            assert!(samples.len() > 1000, "{name} decoded too few samples");
+            assert!(
+                samples.iter().any(|s| s.abs() > 0.02),
+                "{name} decoded as silence"
+            );
+        }
     }
 }

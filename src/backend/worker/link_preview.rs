@@ -7,17 +7,22 @@ use std::time::Duration;
 
 use crate::model::{ComposedPreview, LinkPreview};
 
-const USER_AGENT: &str = concat!("ZapFast/", env!("CARGO_PKG_VERSION"));
+/// Matches WhatsApp's own link-preview crawler so sites like Facebook,
+/// YouTube, TikTok, Reddit and Amazon serve Open Graph metadata instead of
+/// login walls, bot challenges or oversized SPA shells.
+const USER_AGENT: &str = "WhatsApp/2.25.12.75 A";
+const PAGE_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+const IMAGE_ACCEPT: &str = "image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8";
 /// Page and picture together.
-const TOTAL_TIME: Duration = Duration::from_secs(5);
+const TOTAL_TIME: Duration = Duration::from_secs(10);
 /// The end of `TOTAL_TIME` kept for parsing the page, a head of at most
 /// `MAX_PAGE` bytes, after reading stops.
 const PARSE_TIME: Duration = Duration::from_millis(500);
 /// Reading stops where the head ends; this bounds a page whose head does not.
 /// Some heads are long: YouTube's tags start about 760 KiB in.
 const MAX_PAGE: usize = 2 * 1024 * 1024;
-const MAX_IMAGE: usize = 2 * 1024 * 1024;
-const MAX_REDIRECTS: usize = 5;
+const MAX_IMAGE: usize = 4 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 8;
 const THUMB_SIDE: u32 = 300;
 const MIN_SIDE: u32 = 16;
 /// The widest or tallest picture worth decoding, and the most memory its
@@ -42,11 +47,7 @@ pub(super) struct PageMeta {
 pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
     // ASCII lowercasing keeps byte offsets, so searches on `lower` index `html`.
     let lower = html.to_ascii_lowercase();
-    let end = ["</head>", "<body"]
-        .iter()
-        .filter_map(|marker| lower.find(marker))
-        .min()
-        .unwrap_or(html.len());
+    let end = html.len();
 
     let mut metas: Vec<(String, String)> = Vec::new();
     let mut title_tag = None;
@@ -55,7 +56,29 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
         let start = at + found;
         at = start + 1;
         let rest = &lower[start..end];
-        if tag_is(rest, "<meta") {
+        if rest.starts_with("<!--") {
+            at = lower[start + 4..end]
+                .find("-->")
+                .map_or(end, |n| start + 4 + n + 3);
+        } else if tag_is(rest, "<script") {
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
+            let body = start + open + 1;
+            at = lower[body..end]
+                .find("</script")
+                .map_or(end, |n| body + n + 8);
+        } else if tag_is(rest, "<style") {
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
+            let body = start + open + 1;
+            at = lower[body..end]
+                .find("</style")
+                .map_or(end, |n| body + n + 7);
+        } else if tag_is(rest, "</head") || tag_is(rest, "<body") {
+            break;
+        } else if tag_is(rest, "<meta") {
             let (attrs, used) = attributes(&html[start + 5..end]);
             at = start + 5 + used;
             let mut key = None;
@@ -71,7 +94,9 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
                 metas.push((key.trim().to_ascii_lowercase(), content));
             }
         } else if title_tag.is_none() && tag_is(rest, "<title") {
-            let Some(open) = rest.find('>') else { break };
+            let Some(open) = find_tag_end(rest) else {
+                break;
+            };
             let body = start + open + 1;
             // An unclosed title runs to the end of the head.
             let close = lower[body..end].find("</title").map_or(end, |n| body + n);
@@ -94,7 +119,15 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
         &["og:description", "twitter:description", "description"],
         DESCRIPTION_CHARS,
     );
-    let image = ["og:image", "twitter:image"].iter().find_map(|wanted| {
+    let image = [
+        "og:image",
+        "og:image:secure_url",
+        "og:image:url",
+        "twitter:image",
+        "twitter:image:src",
+    ]
+    .iter()
+    .find_map(|wanted| {
         metas
             .iter()
             .filter(|(key, _)| key == wanted)
@@ -105,6 +138,31 @@ pub(super) fn parse_page(html: &str, base: &reqwest::Url) -> PageMeta {
         description,
         image,
     }
+}
+
+/// Finds the closing `>` of an opening tag, ignoring `>` inside quoted
+/// attribute values.
+fn find_tag_end(tag: &str) -> Option<usize> {
+    let bytes = tag.as_bytes();
+    let mut after_equals = false;
+    let mut quote = None;
+    for (i, &byte) in bytes.iter().enumerate().skip(1) {
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+        } else if byte == b'>' {
+            return Some(i);
+        } else if after_equals && matches!(byte, b'"' | b'\'') {
+            quote = Some(byte);
+            after_equals = false;
+        } else if byte == b'=' {
+            after_equals = true;
+        } else if !byte.is_ascii_whitespace() {
+            after_equals = false;
+        }
+    }
+    None
 }
 
 /// Whether `rest` starts with the tag `name` followed by a name boundary.
@@ -643,10 +701,17 @@ async fn preview_from(
     // Reading stops early enough to leave parsing its time before `deadline`,
     // so a head cut short by the time still gives its title.
     let read_by = deadline.checked_sub(PARSE_TIME).unwrap_or(deadline);
-    let response = tokio::time::timeout_at(read_by, client.get(parsed).send())
-        .await
-        .ok()?
-        .ok()?;
+    let response = tokio::time::timeout_at(
+        read_by,
+        client
+            .get(parsed)
+            .header(reqwest::header::ACCEPT, PAGE_ACCEPT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -655,10 +720,13 @@ async fn preview_from(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| {
-            value
-                .trim_start()
-                .to_ascii_lowercase()
-                .starts_with("text/html")
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            mime == "text/html" || mime == "application/xhtml+xml"
         });
     if !is_html {
         return None;
@@ -700,7 +768,12 @@ async fn fetch_image(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     if !literal_host_allowed(&url) {
         return None;
     }
-    let response = client.get(url).send().await.ok()?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, IMAGE_ACCEPT)
+        .send()
+        .await
+        .ok()?;
     if !response.status().is_success() {
         return None;
     }
